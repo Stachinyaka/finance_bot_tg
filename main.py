@@ -4,7 +4,8 @@ import json
 import os
 import re
 import sqlite3
-import time
+import sys
+import hmac
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -52,7 +53,7 @@ def amount(s):
 
 
 def money(n):
-    r, k = divmod(n, 100)
+    r, k = divmod(int(n), 100)
     return f"{r:,}".replace(",", " ") + (f",{k:02}" if k else "") + " ₽"
 
 
@@ -92,17 +93,10 @@ def workbook(rows, totals, span):
 
 
 class Bot:
-    def __init__(self, path, api):
+    def __init__(self, db, api):
         self.api = api
+        self.db = db
         self.sessions = {}
-        self.db = sqlite3.connect(path)
-        self.db.executescript("""
-        CREATE TABLE IF NOT EXISTS expenses(
-            uid INTEGER, d TEXT, category TEXT, cents INTEGER, draft TEXT UNIQUE);
-        CREATE INDEX IF NOT EXISTS by_day ON expenses(uid,d);
-        CREATE TABLE IF NOT EXISTS limits(
-            uid INTEGER, a TEXT, b TEXT, cents INTEGER, PRIMARY KEY(uid,a,b));
-        """)
 
     def handle(self, update):
         cb = update.get("callback_query", {})
@@ -154,7 +148,7 @@ class Bot:
             state.clear()
             state["span"] = span
             rows = self.db.execute(
-                "SELECT d,category,cents FROM expenses WHERE uid=? AND d BETWEEN ? AND ? ORDER BY d,rowid",
+                "SELECT d,category,cents FROM expenses WHERE uid=? AND d BETWEEN ? AND ? ORDER BY d,draft",
                 (uid, *span)).fetchall()
             totals = Counter()
             for _, category, n in rows:
@@ -198,13 +192,12 @@ class Bot:
         if action in ("/cancel", "delete"):
             return finish("Черновик удалён. Сохранённые данные не изменились.")
         if action == "save":
-            with self.db:
-                if state["budget"]:
-                    self.db.execute("INSERT OR REPLACE INTO limits VALUES(?,?,?,?)",
-                                    (uid, *state["span"], state["amount"]))
-                else:
-                    self.db.execute("INSERT OR IGNORE INTO expenses VALUES(?,?,?,?,?)",
-                                    (uid, state["date"], state["category"], state["amount"], state["draft"]))
+            if state["budget"]:
+                self.db.execute("INSERT INTO limits VALUES(?,?,?,?) ON CONFLICT(uid,a,b) DO UPDATE SET cents=excluded.cents",
+                                (uid, *state["span"], state["amount"]))
+            else:
+                self.db.execute("INSERT INTO expenses VALUES(?,?,?,?,?) ON CONFLICT(draft) DO NOTHING",
+                                (uid, state["date"], state["category"], state["amount"], state["draft"]))
             return finish("Лимит сохранён." if state["budget"] else "Расход сохранён.")
         if action in CATEGORIES:
             state["category"] = action
@@ -246,47 +239,145 @@ class Bot:
         finish("Выберите действие. Для отмены ввода отправьте /cancel.")
 
 
-def main():
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS expenses(
+    uid BIGINT, d TEXT, category TEXT, cents BIGINT, draft TEXT PRIMARY KEY)""",
+    "CREATE INDEX IF NOT EXISTS by_day ON expenses(uid,d)",
+    """CREATE TABLE IF NOT EXISTS limits(
+    uid BIGINT, a TEXT, b TEXT, cents BIGINT, PRIMARY KEY(uid,a,b))""",
+    "CREATE TABLE IF NOT EXISTS dialogs(uid BIGINT PRIMARY KEY, payload TEXT)",
+    "CREATE TABLE IF NOT EXISTS received(update_id BIGINT PRIMARY KEY)"
+]
+
+
+class Database:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, query, values=()):
+        return self.conn.execute(query.replace("?", "%s"), values)
+
+
+def connect(url):
+    import psycopg
+    return psycopg.connect(url, connect_timeout=10, prepare_threshold=None)
+
+
+def setup(db):
+    for query in SCHEMA:
+        db.execute(query)
+
+
+def process(db, update, uid, api):
+    # One transaction covers the update ID, the draft and the financial changes.
+    if not db.execute("INSERT INTO received VALUES(?) ON CONFLICT DO NOTHING RETURNING update_id",
+                      (update["update_id"],)).fetchone():
+        return
+    db.execute("INSERT INTO dialogs VALUES(?,?) ON CONFLICT DO NOTHING", (uid, "{}"))
+    lock = "" if isinstance(db, sqlite3.Connection) else " FOR UPDATE"
+    payload = db.execute("SELECT payload FROM dialogs WHERE uid=?" + lock, (uid,)).fetchone()[0]
+    bot = Bot(db, api)
+    bot.sessions[uid] = json.loads(payload)
+    bot.handle(update)
+    db.execute("UPDATE dialogs SET payload=? WHERE uid=?", (json.dumps(bot.sessions[uid]), uid))
+
+
+def secret():
+    return hmac.digest(os.environ["BOT_TOKEN"].strip().encode(), b"finance-webhook-v1", "sha256").hex()
+
+
+def telegram(method, **params):
     import requests
-    token = os.getenv("BOT_TOKEN", "").strip()
-    if not token:
-        from getpass import getpass
-        token = getpass("Вставьте токен от BotFather и нажмите Enter (ввод скрыт) ").strip()
-    if not token:
-        raise SystemExit("Токен не указан.")
+    token = os.environ["BOT_TOKEN"].strip()
+    doc = params.pop("document", None)
+    if "reply_markup" in params:
+        params["reply_markup"] = json.dumps(params["reply_markup"])
+    files = {"document": ("expenses.xlsx", doc)} if doc else None
+    r = requests.post(f"https://api.telegram.org/bot{token}/{method}",
+                      data=params, files=files, timeout=(5, 20))
+    if not r.ok or not r.json().get("ok"):
+        if method == "answerCallbackQuery" and r.status_code == 400:
+            return
+        raise RuntimeError(f"Telegram {method} HTTP {r.status_code}")
 
-    def api(method, **params):
-        doc = params.pop("document", None)
-        files = {"document": ("expenses.xlsx", doc)} if doc else None
-        if "reply_markup" in params:
-            params["reply_markup"] = json.dumps(params["reply_markup"])
-        response = requests.post(f"https://api.telegram.org/bot{token}/{method}",
-                                 data=params, files=files, timeout=(10, 50))
-        response.raise_for_status()
-        return response.json()["result"]
 
-    db_dir = Path("/app/data") if Path("/app/data").is_dir() else Path(__file__).resolve().parent
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    bot = Bot(db_dir / "finance.sqlite3", api)
-    offset = 0
-    while True:
+def dispatch(update):
+    cb = update.get("callback_query", {})
+    msg = cb.get("message") or update.get("message", {})
+    chat = msg.get("chat", {})
+    uid = chat.get("id")
+    if chat.get("type") != "private" or uid != (cb or msg).get("from", {}).get("id"):
+        return
+    outbox = []
+    with connect(os.environ["DATABASE_URL"]) as conn:
+        process(Database(conn), update, uid, lambda method, **kw: outbox.append((method, kw)))
+    # Never repeat a financial write if delivery of a reply fails.
+    for method, params in outbox:
         try:
-            updates = api("getUpdates", offset=offset, timeout=30,
-                          allowed_updates=json.dumps(["message", "callback_query"]))
-            for update in updates:
-                offset = update["update_id"] + 1
-                try:
-                    bot.handle(update)
-                except (requests.RequestException, sqlite3.Error) as err:
-                    print("Ошибка обработки", type(err).__name__, flush=True)
-        except requests.HTTPError as err:
-            if err.response.status_code in (401, 404, 409):
-                raise SystemExit("Проверьте токен, отключите webhook и другие запущенные копии бота.") from None
-            time.sleep(5)
-        except requests.RequestException:
-            time.sleep(5)
+            telegram(method, **params)
+        except Exception as exc:
+            print("Ошибка ответа Telegram", method, type(exc).__name__, flush=True)
+
+
+def app(env, start_response):
+    def reply(status):
+        start_response(status, [("Content-Type", "text/plain")])
+        return [b"OK" if status.startswith("200") else b"Error"]
+    if env.get("PATH_INFO") == "/":
+        return reply("200 OK")
+    if env.get("PATH_INFO") != "/telegram" or env.get("REQUEST_METHOD") != "POST":
+        return reply("404 Not Found")
+    given = env.get("HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN", "")
+    if not os.getenv("BOT_TOKEN") or not hmac.compare_digest(given.encode(), secret().encode()):
+        return reply("403 Forbidden")
+    try:
+        size = int(env.get("CONTENT_LENGTH") or 0)
+        if not 0 < size <= 1048576:
+            return reply("400 Bad Request")
+        dispatch(json.loads(env["wsgi.input"].read(size)))
+        return reply("200 OK")
+    except Exception as exc:
+        print("Ошибка обработки", type(exc).__name__, flush=True)
+        return reply("503 Service Unavailable")
+
+
+def migrate(path, url, owner):
+    with sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True) as src, connect(url) as conn:
+        db = Database(conn)
+        setup(db)
+        for table, columns, key in [
+            ("expenses", "uid,d,category,cents,draft", "draft"),
+            ("limits", "uid,a,b,cents", "uid,a,b")
+        ]:
+            count = 0
+            for row in src.execute(f"SELECT {columns} FROM {table} WHERE uid=?", (owner,)):
+                marks = ",".join("?" for _ in row)
+                count += db.execute(f"INSERT INTO {table} VALUES({marks}) ON CONFLICT({key}) DO NOTHING", row).rowcount
+            print(table, count)
+    print("Перенос завершён. Существующие записи сохранены.")
+
+
+def run():
+    if sys.argv[1:] == ["migrate"]:
+        from getpass import getpass
+        migrate("finance.sqlite3", getpass("Строка подключения Neon (ввод скрыт) ").strip(),
+                int(input("Ваш Telegram ID ")))
+        return
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    if domain and os.getenv("BOT_TOKEN") and os.getenv("DATABASE_URL"):
+        with connect(os.environ["DATABASE_URL"]) as conn:
+            setup(Database(conn))
+        telegram("setWebhook", url=f"https://{domain}/telegram", secret_token=secret(),
+                 max_connections=1, allowed_updates=json.dumps(["message", "callback_query"]))
+        print("Webhook подключён", flush=True)
+    else:
+        print("Ожидаю домен Railway, BOT_TOKEN и DATABASE_URL. После настройки перезапустите сервис.", flush=True)
+    os.execl(sys.executable, sys.executable, "-m", "gunicorn", "--bind",
+             "0.0.0.0:" + os.getenv("PORT", "8080"), "--timeout", "90", "main:app")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        run()
+    except Exception as exc:
+        raise SystemExit("Ошибка запуска или импорта — " + (str(exc) if type(exc) is RuntimeError else type(exc).__name__)) from None
