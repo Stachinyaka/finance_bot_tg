@@ -265,7 +265,10 @@ def main():
         response.raise_for_status()
         return response.json()["result"]
 
-    bot = Bot(Path(__file__).with_name("finance.sqlite3"), api)
+    db_dir = Path("/app/data") if Path("/app/data").is_dir() else Path(__file__).resolve().parent
+    db_dir.mkdir(parents=True, exist_ok=True)
+
+    bot = Bot(db_dir / "finance.sqlite3", api)
     offset = 0
     while True:
         try:
